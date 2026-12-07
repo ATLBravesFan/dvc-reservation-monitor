@@ -1,1 +1,1 @@
-Verify David's alternate-network Worker ingestion after successful deployment 2026-11-10.
+Verify David's bounded lease contention recovery after fix 93aa8ca69b87ef668f7bddc3da7fa8abf8c19d3a on 2026-12-07.
