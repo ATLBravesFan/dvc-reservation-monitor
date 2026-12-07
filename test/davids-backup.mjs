@@ -26,3 +26,59 @@ assert.equal((await ingest(sample, "Bearer wrong-token")).status, 401);
 assert.equal((await ingest("")).status, 400);
 assert.equal((await ingest("not a confirmed reservation page")).status, 422);
 console.log("David's alternate-network authentication and parsing tests passed");
+
+ 
+// Regression: a legitimate 90-second Worker lease must not make the GitHub
+// recovery fail or cause it to re-submit an older inventory after the conflict.
+const { ingestWithLeaseRetry } = await import("../scripts/davids-alternate-network.mjs");
+const response = (status, body) => new Response(JSON.stringify(body), { status });
+const busy = () => response(409, { ok: false, skipped: true, reason: "already-running" });
+let clock = 0;
+let readCount = 0;
+const submissions = [];
+const warnings = [];
+const result = await ingestWithLeaseRetry({
+  readInventory: async () => ({ html: String(++readCount), parsed: [1, 2] }),
+  submitInventory: async html => {
+    submissions.push(html);
+    return clock < 90000 ? busy() : response(200, { ok: true, count: 2, alerts: 1 });
+  },
+  sleep: async ms => { clock += ms; },
+  now: () => clock,
+  warn: msg => warnings.push(msg),
+});
+assert.equal(clock, 90000);
+assert.equal(result.ingested, 2);
+assert.equal(result.queuedAlerts, 1);
+assert.equal(new Set(submissions).size, submissions.length);
+assert.equal(readCount, submissions.length);
+assert.equal(warnings.length, submissions.length - 1);
+
+clock = 0;
+await assert.rejects(ingestWithLeaseRetry({
+  readInventory: async () => ({ html: sample, parsed: [1] }),
+  submitInventory: async () => busy(),
+  sleep: async ms => { clock += ms; },
+  now: () => clock,
+  warn: () => {},
+}), /remained lease-busy/);
+assert.equal(clock, 105000);
+
+for (const status of [401, 422, 500, 409]) {
+  let attempts = 0;
+  await assert.rejects(ingestWithLeaseRetry({
+    readInventory: async () => ({ html: sample, parsed: [1] }),
+    submitInventory: async () => {
+      attempts++;
+      return response(status, { ok: false, reason: "other" });
+    },
+    sleep: async () => assert.fail("Non-lease errors must not retry"),
+  }), new RegExp("HTTP " + status));
+  assert.equal(attempts, 1);
+}
+await assert.rejects(ingestWithLeaseRetry({
+  readInventory: async () => ({ html: sample, parsed: [1] }),
+  submitInventory: async () => response(200, { ok: true, skipped: true }),
+  sleep: async () => assert.fail("Skipped ingestion must not report success"),
+}), /did not complete/);
+console.log("David's lease recovery and failure visibility tests passed");
